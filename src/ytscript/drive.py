@@ -10,6 +10,8 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -17,8 +19,16 @@ from urllib.request import getproxies, proxy_bypass
 
 log = logging.getLogger("ytscript")
 
-# The host every call in this module goes to; only its proxy settings matter.
+# The host every Drive call goes to; only its proxy settings matter.
 API_HOST = "www.googleapis.com"
+# Where a saved sign-in is swapped for a fresh access token before each run.
+TOKEN_HOST = "oauth2.googleapis.com"
+
+# google-auth retries a 5xx from the token endpoint itself but gives up on the first
+# connection that drops, which a busy proxy produces every so often. A few more goes,
+# 2s then 4s apart, cover that without holding up a run that really is offline.
+REFRESH_ATTEMPTS = 3
+REFRESH_BACKOFF = 2.0
 
 # "drive.file" is per-file access: the app only ever sees what it created itself,
 # which is all an uploader needs. "drive" is the whole Drive and is what an
@@ -41,9 +51,10 @@ _INSTALL_HINT = (
 
 _AUTH_HINT = "run 'ytscript drive-auth' once to authorise the upload"
 
-# Names of the client's own errors for a request that never got an answer. Everything
-# else it raises means Google replied, and the reply says more than a hint would.
-_UNREACHED = ("ServerNotFoundError", "ProxyError", "ConnectionError", "Timeout")
+# Names of the clients' own errors for a request that never got an answer — google-auth
+# wraps every one of those as a TransportError. Everything else they raise means Google
+# replied, and the reply says more than a hint would.
+_UNREACHED = ("ServerNotFoundError", "ProxyError", "ConnectionError", "Timeout", "TransportError")
 
 
 class DriveError(RuntimeError):
@@ -109,13 +120,13 @@ def system_proxy(host: str = API_HOST) -> str | None:
     return url if "://" in url else f"http://{url}"
 
 
-def _unreachable_hint() -> str:
+def _unreachable_hint(host: str = API_HOST) -> str:
     """What to say about a request that got no answer, given how this machine connects."""
-    proxy = system_proxy()
+    proxy = system_proxy(host)
     if proxy:
-        return f"the request went through the proxy at {proxy}, which could not reach {API_HOST}"
+        return f"the request went through the proxy at {proxy}, which could not reach {host}"
     return (
-        f"nothing on this machine proxies {API_HOST}, so the request went direct; where "
+        f"nothing on this machine proxies {host}, so the request went direct; where "
         "that is blocked, set HTTPS_PROXY in the environment or a system-wide proxy, "
         "which ytscript picks up on its own"
     )
@@ -128,6 +139,18 @@ def _never_reached_google(exc: BaseException) -> bool:
     timeout that a blocked or unproxied connection to googleapis.com produces.
     """
     return isinstance(exc, OSError) or type(exc).__name__ in _UNREACHED
+
+
+def _refresh_failed(exc: BaseException) -> DriveError:
+    """The error for a saved token that could not be refreshed, by what went wrong."""
+    if _never_reached_google(exc):
+        # The token never reached Google, so nothing says it is bad, and a fresh
+        # sign-in would have to get through the same connection anyway.
+        return DriveError(
+            f"could not refresh the saved Drive token: {exc}; {_unreachable_hint(TOKEN_HOST)}. "
+            "The sign-in itself needs no redoing: run again once the connection is back"
+        )
+    return DriveError(f"the saved Drive token could not be refreshed ({exc}); {_AUTH_HINT}")
 
 
 def _quote(value: str) -> str:
@@ -148,6 +171,7 @@ class DriveUploader:
         token_file: Path | str | None = None,
         service_account_file: Path | str | None = None,
         scope: str = "drive.file",
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.folder_id = parse_folder_id(folder_id) if folder_id else None
         self.folder_name = folder_name or None
@@ -155,6 +179,7 @@ class DriveUploader:
         self.token_file = Path(token_file) if token_file else None
         self.service_account_file = Path(service_account_file) if service_account_file else None
         self.scope = scope
+        self._sleep = sleep
         self._service: Any = None
         self._parent: str | None = None
 
@@ -266,18 +291,37 @@ class DriveUploader:
             except ImportError as exc:
                 raise DriveError(_INSTALL_HINT) from exc
             try:
-                credentials.refresh(Request())
+                self._refresh(credentials, Request())
             except Exception as exc:
+                # drive-auth carries on to a fresh sign-in, which is what it is for.
                 if not interactive:
-                    raise DriveError(
-                        f"the saved Drive token could not be refreshed ({exc}); {_AUTH_HINT}"
-                    ) from exc
+                    raise _refresh_failed(exc) from exc
             else:
                 self._save_token(credentials)
                 return credentials
         if not interactive:
             raise DriveError(f"no Google Drive authorisation on file; {_AUTH_HINT}")
         return self._run_flow()
+
+    def _refresh(self, credentials: Any, request: Any) -> None:
+        """Trade the refresh token for an access token, riding out a dropped connection."""
+        for attempt in range(1, REFRESH_ATTEMPTS + 1):
+            try:
+                credentials.refresh(request)
+                return
+            except Exception as exc:
+                # An answer from Google (a revoked token, say) will not change on a retry.
+                if not _never_reached_google(exc) or attempt == REFRESH_ATTEMPTS:
+                    raise
+                delay = REFRESH_BACKOFF * 2 ** (attempt - 1)
+                log.warning(
+                    "refreshing the Drive token failed (attempt %d of %d): %s; retrying in %.0fs",
+                    attempt,
+                    REFRESH_ATTEMPTS,
+                    exc,
+                    delay,
+                )
+                self._sleep(delay)
 
     def authorize(self) -> Path | None:
         """Walk through the browser sign-in and cache the token. Returns its path."""

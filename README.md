@@ -583,6 +583,13 @@ silently declines to proxy anything when PySocks is missing, so a proxy setting 
 looks right does nothing at all. The `drive` extra installs it, and `uv sync --extra
 drive` is the repair.
 
+Before the first download, the saved sign-in is refreshed at `oauth2.googleapis.com`, through
+the same proxy. A connection that drops there (an `SSLEOFError`, say) is tried twice
+more, a few seconds apart. If it stays down, the error says it is the network. The
+saved token is still good and `drive-auth` will not help, so run again once the
+connection is back. Only an answer from Google itself, such as `invalid_grant` for a
+revoked or week-old token, asks for a fresh sign-in.
+
 ### Who this lets into your Drive
 
 Only you. Publishing is about the consent screen, not about your files: it means any

@@ -116,6 +116,91 @@ def test_a_token_authorised_for_a_narrower_scope_is_refused(tmp_path: Path) -> N
         uploader.connect()
 
 
+class TransportError(Exception):
+    """Stands in for google.auth.exceptions.TransportError: the connection dropped."""
+
+
+class RefreshError(Exception):
+    """Stands in for google.auth.exceptions.RefreshError: Google answered no."""
+
+
+class ExpiredCredentials:
+    """A saved sign-in whose access token has lapsed; each refresh raises the next failure."""
+
+    valid = False
+    expired = True
+    refresh_token = "y"
+
+    def __init__(self, *failures: Exception) -> None:
+        self.failures = list(failures)
+        self.refreshes = 0
+
+    def refresh(self, request) -> None:
+        self.refreshes += 1
+        if self.failures:
+            raise self.failures.pop(0)
+        self.valid = True
+
+    def to_json(self) -> str:
+        return '{"token": "fresh"}'
+
+
+@pytest.fixture()
+def refreshing(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """An uploader holding the given expired sign-in, with google-auth's transport stubbed."""
+    import sys
+    import types
+
+    transport = types.ModuleType("google.auth.transport.requests")
+    transport.Request = object
+    monkeypatch.setitem(sys.modules, "google.auth.transport.requests", transport)
+
+    def make(credentials: ExpiredCredentials):
+        sleeps: list[float] = []
+        uploader = DriveUploader(
+            credentials_file=tmp_path / "creds.json",
+            token_file=tmp_path / "token.json",
+            sleep=sleeps.append,
+        )
+        monkeypatch.setattr(uploader, "_saved_credentials", lambda: credentials)
+        return uploader, sleeps
+
+    return make
+
+
+def test_a_dropped_token_refresh_is_retried(refreshing, tmp_path: Path) -> None:
+    credentials = ExpiredCredentials(TransportError("SSLEOFError: UNEXPECTED_EOF_WHILE_READING"))
+    uploader, sleeps = refreshing(credentials)
+
+    assert uploader._credentials() is credentials
+    assert credentials.refreshes == 2
+    assert sleeps == [2.0]
+    assert "fresh" in (tmp_path / "token.json").read_text(encoding="utf-8")
+
+
+def test_a_refresh_that_never_gets_through_is_a_network_error(refreshing, no_proxy) -> None:
+    credentials = ExpiredCredentials(*[TransportError("SSLEOFError: EOF")] * 3)
+    uploader, sleeps = refreshing(credentials)
+
+    with pytest.raises(DriveError) as caught:
+        uploader._credentials()
+    message = str(caught.value)
+    assert "oauth2.googleapis.com" in message and "HTTPS_PROXY" in message
+    # Signing in again would not help, so the error does not send anyone there.
+    assert "drive-auth" not in message
+    assert credentials.refreshes == 3
+    assert sleeps == [2.0, 4.0]
+
+
+def test_a_token_google_refuses_still_asks_for_a_sign_in(refreshing) -> None:
+    credentials = ExpiredCredentials(RefreshError("invalid_grant: Token has been revoked."))
+    uploader, sleeps = refreshing(credentials)
+
+    with pytest.raises(DriveError, match=r"invalid_grant.*drive-auth"):
+        uploader._credentials()
+    assert credentials.refreshes == 1 and sleeps == []
+
+
 def test_a_missing_service_account_key_is_reported(tmp_path: Path) -> None:
     uploader = DriveUploader(service_account_file=tmp_path / "sa.json", folder_id="1AbC")
     with pytest.raises(DriveError, match="not found"):
