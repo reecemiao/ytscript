@@ -89,6 +89,9 @@ class RunReport:
     members_only: list[str] = field(default_factory=list)
     """Videos passed over because ``include_members_only`` is off."""
 
+    members_only_backlog: list[str] = field(default_factory=list)
+    """Members-only videos an earlier run passed over, picked up now it is on."""
+
     retried: list[str] = field(default_factory=list)
     """Videos brought back from the state file's failure list, outside the usual window."""
 

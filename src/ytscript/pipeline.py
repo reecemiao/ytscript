@@ -6,6 +6,7 @@ import logging
 import tempfile
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -132,6 +133,10 @@ class Pipeline:
         ignores ``retry_max_attempts``. ``catch_up`` (``catch_up`` in the config when
         left unset) lists back as far as the last run reached instead of stopping at
         ``check_limit``; an explicit ``limit`` overrules it.
+
+        Members-only videos passed over while ``include_members_only`` is off are noted
+        in the state file, and a run with it on takes every one of them, however far
+        back they now sit (but not under ``only_failed``).
         """
         config = self.config
         state = State.load(config.state_file)
@@ -149,12 +154,28 @@ class Pipeline:
                 limit = config.initial_backfill if state.is_empty else config.check_limit
             videos = self.client.latest_videos(config.channel, limit)
         report.checked = len(videos)
+        changed = False
         if not config.include_members_only:
-            report.members_only = [video.id for video in videos if video.members_only]
+            passed_over = [video for video in videos if video.members_only]
+            report.members_only = [video.id for video in passed_over]
             videos = [video for video in videos if not video.members_only]
+            # Noted down so the day the setting goes on picks them up, even once they
+            # have dropped out of the check_limit window.
+            for video in passed_over:
+                changed |= state.skip_members_only(
+                    video.id,
+                    title=video.title,
+                    url=video.url,
+                    upload_date=video.upload_date.isoformat() if video.upload_date else None,
+                )
         pending = select_videos(videos, state)
         report.skipped = [video.id for video in videos if state.seen(video.id)]
 
+        if config.include_members_only and not only_failed:
+            if not state.members_only_swept:
+                self._sweep_members_only(state)
+                changed = True
+            pending = self._members_only_backlog(state, report, pending) + pending
         if retry:
             # The failures come first: the oldest stuck video is the one most likely
             # to fall out of the listing window for good.
@@ -162,6 +183,8 @@ class Pipeline:
         if only_failed:
             report.checked = len(pending)
 
+        if changed and not dry_run:
+            state.save()
         if not pending:
             return report
         if dry_run:
@@ -235,6 +258,56 @@ class Pipeline:
                 report.catch_up_capped = True
                 return videos
             count = min(count * 2, config.catch_up_limit)
+
+    def _sweep_members_only(self, state: State) -> None:
+        """Note the members-only videos runs before the state file kept count passed over.
+
+        Those runs wrote nothing down about them, so the channel is listed back as far
+        as the oldest video the state file knows — the furthest an earlier run reached
+        — and every members-only video in that stretch without a script goes into
+        ``state.members_only``. Done once per state file.
+        """
+        config = self.config
+        known = set(state.videos) | set(state.failures)
+        count = max(config.check_limit, len(known))
+        while True:
+            videos = self.client.latest_videos(config.channel, count)
+            listed = {video.id for video in videos}
+            # A video deleted since leaves the set uncovered; the channel's end stops it.
+            if known <= listed or len(videos) < count:
+                break
+            count *= 2
+        reach = max((i for i, video in enumerate(videos) if video.id in known), default=-1)
+        found = 0
+        for video in videos[: reach + 1]:
+            if video.members_only and state.skip_members_only(
+                video.id,
+                title=video.title,
+                url=video.url,
+                upload_date=video.upload_date.isoformat() if video.upload_date else None,
+            ):
+                found += 1
+        log.info(
+            "listed %d video(s) back to the oldest one on record; %d members-only video(s) "
+            "earlier runs passed over",
+            len(videos),
+            found,
+        )
+        state.members_only_swept = True
+
+    def _members_only_backlog(
+        self, state: State, report: RunReport, already: list[Video]
+    ) -> list[Video]:
+        """The members-only videos earlier runs passed over, now that they can be had."""
+        known = {video.id for video in already}
+        pending: list[Video] = []
+        for entry in state.skipped_members_only():
+            # One still inside the listing window is already lined up for its turn.
+            if entry["id"] in known:
+                continue
+            pending.append(replace(video_from_failure(entry), members_only=True))
+            report.members_only_backlog.append(entry["id"])
+        return pending
 
     def _failed_videos(
         self, state: State, report: RunReport, already: list[Video], force: bool

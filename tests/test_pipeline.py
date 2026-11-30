@@ -347,8 +347,10 @@ def test_members_only_videos_are_skipped_by_default(tmp_path: Path) -> None:
     assert report.checked == 3
     assert report.members_only == ["vid001"]
     assert client.downloaded == ["vid002", "vid000"]
-    # Nothing is recorded for it, so it comes back the day the membership starts.
-    assert "vid001" not in State.load(tmp_path / "state.json").videos
+    # Not done, but noted, so it comes back the day the membership starts.
+    state = State.load(tmp_path / "state.json")
+    assert "vid001" not in state.videos
+    assert state.members_only["vid001"]["title"] == "Episode 1"
 
 
 def test_members_only_videos_are_taken_when_signed_in(tmp_path: Path) -> None:
@@ -363,6 +365,159 @@ def test_members_only_videos_are_taken_when_signed_in(tmp_path: Path) -> None:
 
     assert report.members_only == []
     assert sorted(client.downloaded) == ["vid000", "vid001", "vid002"]
+
+
+def _signed_in(tmp_path: Path, **kwargs) -> Config:
+    return make_config(
+        tmp_path, include_members_only=True, cookies_file=tmp_path / "cookies.txt", **kwargs
+    )
+
+
+def test_turning_members_only_on_takes_every_one_skipped_before(tmp_path: Path) -> None:
+    # vid002 and vid004 are members-only; the first run skips them.
+    videos = _with_members_only(_with_members_only(make_videos(6), 2), 4)
+    client = FakeYouTubeClient(videos)
+    config = make_config(tmp_path, initial_backfill=6, check_limit=2)
+    Pipeline(config, client=client, transcriber=FakeTranscriber()).run()
+    assert sorted(State.load(tmp_path / "state.json").members_only) == ["vid002", "vid004"]
+
+    # Ten uploads later both have long left the two-video window.
+    client.videos = make_videos(10, start=100) + videos
+    Pipeline(config, client=client, transcriber=FakeTranscriber()).run(limit=10)
+
+    signed_in = _signed_in(tmp_path, initial_backfill=6, check_limit=2)
+    client.downloaded.clear()
+    report = Pipeline(signed_in, client=client, transcriber=FakeTranscriber()).run()
+
+    assert client.listed[-1] == ("@testchannel", 2)
+    assert report.members_only_backlog == ["vid004", "vid002"]  # oldest first
+    assert client.downloaded == ["vid004", "vid002"]
+    state = State.load(tmp_path / "state.json")
+    assert state.seen("vid002") and state.seen("vid004")
+    assert state.members_only == {}
+
+    # Done is done: the next run has nothing left to pick up.
+    again = Pipeline(signed_in, client=client, transcriber=FakeTranscriber()).run()
+    assert again.members_only_backlog == []
+
+
+def test_a_backlog_video_still_in_the_window_is_taken_once(tmp_path: Path) -> None:
+    videos = _with_members_only(make_videos(3), 0)
+    client = FakeYouTubeClient(videos)
+    Pipeline(
+        make_config(tmp_path, initial_backfill=3), client=client, transcriber=FakeTranscriber()
+    ).run()
+
+    client.downloaded.clear()
+    report = Pipeline(
+        _signed_in(tmp_path, check_limit=3), client=client, transcriber=FakeTranscriber()
+    ).run()
+    assert client.downloaded == ["vid000"]
+    assert report.members_only_backlog == []
+
+
+def test_a_backlog_video_that_fails_moves_to_the_failure_list(tmp_path: Path) -> None:
+    videos = _with_members_only(make_videos(4), 3)
+    client = FakeYouTubeClient(videos)
+    Pipeline(
+        make_config(tmp_path, initial_backfill=4), client=client, transcriber=FakeTranscriber()
+    ).run()
+
+    signed_in = _signed_in(tmp_path, check_limit=1)
+    failing = FakeTranscriber(fail_on={"vid003"})
+    report = Pipeline(signed_in, client=client, transcriber=failing).run()
+    assert report.members_only_backlog == ["vid003"]
+    state = State.load(tmp_path / "state.json")
+    assert state.members_only == {}
+    assert state.failures["vid003"]["members_only"] is True
+
+    # From here it waits for --retry-failed like any other failure.
+    report = Pipeline(signed_in, client=client, transcriber=FakeTranscriber()).run()
+    assert report.members_only_backlog == [] and report.retried == []
+    report = Pipeline(signed_in, client=client, transcriber=FakeTranscriber()).run(
+        retry_failed=True
+    )
+    assert report.retried == ["vid003"]
+
+
+def test_only_failed_leaves_the_members_only_backlog_alone(tmp_path: Path) -> None:
+    videos = _with_members_only(make_videos(2), 1)
+    client = FakeYouTubeClient(videos)
+    Pipeline(
+        make_config(tmp_path, initial_backfill=2), client=client, transcriber=FakeTranscriber()
+    ).run()
+
+    client.downloaded.clear()
+    report = Pipeline(_signed_in(tmp_path), client=client, transcriber=FakeTranscriber()).run(
+        only_failed=True
+    )
+    assert client.downloaded == [] and report.members_only_backlog == []
+    assert "vid001" in State.load(tmp_path / "state.json").members_only
+
+
+def test_a_dry_run_notes_nothing(tmp_path: Path) -> None:
+    videos = _with_members_only(make_videos(2), 1)
+    pipeline, _, _ = build(tmp_path, videos, initial_backfill=2)
+    report = pipeline.run(dry_run=True)
+    assert report.members_only == ["vid001"]
+    assert not (tmp_path / "state.json").exists()
+
+
+def _legacy_state(tmp_path: Path, done: list[str]) -> None:
+    """A version 2 state file: it passed members-only videos over without noting them."""
+    payload = {
+        "version": 2,
+        "channel": "@testchannel",
+        "videos": {video_id: {"transcribed_at": "2024-05-01T00:00:00+00:00"} for video_id in done},
+        "failures": {},
+    }
+    (tmp_path / "state.json").write_text(json.dumps(payload), encoding="utf-8")
+
+
+def test_an_old_state_file_is_swept_back_to_the_oldest_video_it_knows(tmp_path: Path) -> None:
+    # Twelve videos; the old runs reached vid007. Members-only: vid001 and vid005 inside
+    # that stretch, and vid009 beyond it, which no run ever listed.
+    videos = make_videos(12)
+    for index in (1, 5, 9):
+        videos = _with_members_only(videos, index)
+    _legacy_state(tmp_path, [v.id for v in videos[:8] if not v.members_only])
+    client = FakeYouTubeClient(videos)
+
+    report = Pipeline(
+        _signed_in(tmp_path, check_limit=2), client=client, transcriber=FakeTranscriber()
+    ).run()
+
+    # Six ids on record: the sweep lists 6, then 12, which takes in vid007.
+    assert client.listed == [("@testchannel", 2), ("@testchannel", 6), ("@testchannel", 12)]
+    # vid001 is inside the two-video window, so the listing takes it, not the backlog.
+    assert report.members_only_backlog == ["vid005"]
+    assert client.downloaded == ["vid005", "vid001"]
+    state = State.load(tmp_path / "state.json")
+    assert state.members_only_swept and not state.seen("vid009")
+
+    # Once only: the next run lists the usual window and nothing more.
+    client.listed.clear()
+    Pipeline(
+        _signed_in(tmp_path, check_limit=2), client=client, transcriber=FakeTranscriber()
+    ).run()
+    assert client.listed == [("@testchannel", 2)]
+
+
+def test_the_sweep_is_remembered_even_when_it_finds_nothing(tmp_path: Path) -> None:
+    _legacy_state(tmp_path, ["vid000", "vid001"])
+    client = FakeYouTubeClient(make_videos(2))
+    Pipeline(_signed_in(tmp_path), client=client, transcriber=FakeTranscriber()).run()
+    assert State.load(tmp_path / "state.json").members_only_swept
+
+
+def test_a_signed_out_run_does_not_sweep(tmp_path: Path) -> None:
+    _legacy_state(tmp_path, ["vid000"])
+    videos = _with_members_only(make_videos(2), 1)
+    client = FakeYouTubeClient(videos)
+    Pipeline(make_config(tmp_path), client=client, transcriber=FakeTranscriber()).run()
+    assert client.listed == [("@testchannel", 5)]
+    state = State.load(tmp_path / "state.json")
+    assert not state.members_only_swept and "vid001" in state.members_only
 
 
 def test_the_video_primes_the_model_with_its_hashtags(tmp_path: Path) -> None:

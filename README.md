@@ -278,8 +278,23 @@ to include them
 ```
 
 They are recognised from the "Members only" badge in the listing, so nothing is
-downloaded and nothing is written to the state file — the day the membership starts,
-they are picked up like any other unseen video.
+downloaded. Each one is noted in the state file under `members_only`, and the first run
+with the setting on takes all of them, oldest first, however long ago they scrolled out
+of the `check_limit` window:
+
+```
+checked 5 video(s); 5 already had a script
+picked up 7 members-only video(s) an earlier run passed over
+```
+
+A state file from before ytscript kept that note has nothing on record, so the first
+signed-in run lists the channel back as far as the oldest video the state file knows —
+the furthest an earlier run reached — and takes the members-only ones in that stretch.
+It does that once; after that the note covers it. Members-only videos further back than
+any run ever looked are left alone, as they always were; `--limit N` reaches them.
+
+A members-only video that fails on that run moves to the failure list like any other,
+and `--retry-failed` takes it from there.
 
 To transcribe them, point ytscript at cookies from an account that holds the membership
 and turn the setting on:
@@ -301,6 +316,18 @@ store directly, which is the easier of the two: Chromium locks its database whil
 running, so close the browser first, or use `cookies_file` with a `cookies.txt` export
 instead. Either way the cookies are a live login; `cookies.txt` is in `.gitignore`, and
 anything you export under another name belongs there too.
+
+Signed-in requests can only use YouTube's web clients, and those need a JavaScript
+runtime to solve YouTube's challenges. `uv sync` installs one (Deno, through yt-dlp's
+`deno` extra) with the solver scripts. If members-only downloads fail like this:
+
+```
+ERROR: [youtube] DK_lw0iPBtc: The page needs to be reloaded.
+```
+
+the environment is missing them or yt-dlp is out of date; `uv sync` again, and
+`python -m yt_dlp -v --cookies-from-browser firefox --simulate URL` should report
+`JS runtimes: deno-…`.
 
 Turning `include_members_only` on without either cookie setting is refused up front,
 since every one of those downloads would fail. A signed-in run also gets you

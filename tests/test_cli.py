@@ -140,6 +140,20 @@ def test_run_says_how_many_members_only_videos_it_passed_over(
     assert "--members-only" in out
 
 
+def test_run_says_how_many_skipped_members_only_videos_it_picked_up(
+    project: Path, fake_pipeline, capsys: pytest.CaptureFixture
+) -> None:
+    state = State.load(project / "state.json")
+    state.skip_members_only("old1", title="Old one")
+    state.skip_members_only("old2", title="Old two")
+    state.save()
+
+    assert cli.main(["run", "--members-only", "--cookies-from-browser", "firefox"]) == 0
+    out = capsys.readouterr().out
+    assert "picked up 2 members-only video(s) an earlier run passed over" in out
+    assert {"old1", "old2"} <= set(fake_pipeline.downloaded)
+
+
 def test_list_marks_members_only_videos(
     project: Path, fake_pipeline, capsys: pytest.CaptureFixture
 ) -> None:

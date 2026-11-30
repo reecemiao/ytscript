@@ -83,3 +83,38 @@ def test_a_version_one_file_loads_without_failures(tmp_path: Path) -> None:
     path.write_text('{"version": 1, "videos": {"abc": {}}}', encoding="utf-8")
     state = State.load(path)
     assert state.seen("abc") and state.failures == {}
+
+
+def test_skipped_members_only_videos_roundtrip_oldest_first(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    state = State.load(path)
+    assert state.members_only_swept  # a new state file has nothing earlier to sweep
+    assert state.skip_members_only("new", title="New", upload_date="2024-05-02")
+    assert state.skip_members_only("old", title="Old", upload_date="2024-05-01")
+    assert not state.skip_members_only("old", title="Old again")
+    state.save()
+
+    reloaded = State.load(path)
+    assert [entry["id"] for entry in reloaded.skipped_members_only()] == ["old", "new"]
+    assert reloaded.members_only["old"]["title"] == "Old"
+    assert "skipped_at" in reloaded.members_only["old"]
+    assert reloaded.members_only_swept
+
+
+def test_a_members_only_video_leaves_the_backlog_once_it_has_had_its_go(tmp_path: Path) -> None:
+    state = State.load(tmp_path / "state.json")
+    state.skip_members_only("done")
+    state.skip_members_only("broke")
+    state.record("done")
+    state.record_failure("broke", "boom")
+    assert state.members_only == {}
+    # Nor is it noted again while it has a script or a failure on record.
+    assert not state.skip_members_only("done")
+    assert not state.skip_members_only("broke")
+
+
+def test_an_old_state_file_has_not_been_swept(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    path.write_text('{"version": 2, "videos": {"abc": {}}, "failures": {}}', encoding="utf-8")
+    state = State.load(path)
+    assert not state.members_only_swept and state.members_only == {}

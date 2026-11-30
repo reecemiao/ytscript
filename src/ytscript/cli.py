@@ -258,6 +258,11 @@ def _print_report(report: RunReport, dry_run: bool) -> None:
         )
     if report.retried:
         print(f"picked {len(report.retried)} video(s) back up from the failure list")
+    if report.members_only_backlog:
+        print(
+            f"picked up {len(report.members_only_backlog)} members-only video(s) "
+            "an earlier run passed over"
+        )
     if report.given_up:
         print(
             f"left {len(report.given_up)} failed video(s) alone after retry_max_attempts; "

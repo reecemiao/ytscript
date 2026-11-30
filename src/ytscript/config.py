@@ -425,7 +425,8 @@ drive_folder_name = "ytscript"          # folder made in My Drive for the script
 # drive_service_account_file = "drive-service-account.json"   # unattended runs
 
 # Members-only videos are skipped unless you sign in. Point one of the two cookie
-# settings at an account that holds the membership, then turn the flag on.
+# settings at an account that holds the membership, then turn the flag on: the next
+# run takes every members-only video an earlier run skipped, not just the newest few.
 # cookies_file = "cookies.txt"
 # cookies_from_browser = "firefox"          # BROWSER[+KEYRING][:PROFILE][::CONTAINER]
 include_members_only = false

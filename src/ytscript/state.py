@@ -1,4 +1,4 @@
-"""Which videos have already been turned into scripts, and which ones went wrong."""
+"""Which videos have already been turned into scripts, which went wrong, and which waited."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-STATE_VERSION = 2
+STATE_VERSION = 3
 
 
 def _now() -> str:
@@ -25,6 +25,14 @@ class State:
     failures: dict[str, dict[str, Any]] = field(default_factory=dict)
     """Videos whose last attempt raised, keyed by id, so a later run can retry them."""
 
+    members_only: dict[str, dict[str, Any]] = field(default_factory=dict)
+    """Members-only videos passed over while ``include_members_only`` was off, keyed by
+    id, so turning it on picks up every one of them, however far back they now sit."""
+
+    members_only_swept: bool = True
+    """Whether ``members_only`` covers everything earlier runs passed over. False for a
+    state file written before that record was kept; see ``Pipeline._sweep_members_only``."""
+
     @classmethod
     def load(cls, path: Path) -> State:
         path = Path(path)
@@ -40,6 +48,9 @@ class State:
             videos=dict(data.get("videos") or {}),
             # Absent in a version 1 file, which simply has no failures on record.
             failures=dict(data.get("failures") or {}),
+            members_only=dict(data.get("members_only") or {}),
+            # A version 2 file or older passed members-only videos over without a word.
+            members_only_swept=bool(data.get("members_only_swept", False)),
         )
 
     @property
@@ -55,6 +66,7 @@ class State:
         self.videos[video_id] = entry
         # The video is done, so whatever went wrong before no longer needs retrying.
         self.failures.pop(video_id, None)
+        self.members_only.pop(video_id, None)
 
     def record_failure(self, video_id: str, error: str, **details: Any) -> dict[str, Any]:
         """Remember that ``video_id`` raised, keeping the count of attempts so far."""
@@ -72,6 +84,8 @@ class State:
             }
         )
         self.failures[video_id] = entry
+        # It has had its go; from here the failure list's retry rules decide the next one.
+        self.members_only.pop(video_id, None)
         return entry
 
     def attempts(self, video_id: str) -> int:
@@ -92,6 +106,34 @@ class State:
         entries.sort(key=lambda entry: (str(entry.get("first_failed_at") or ""), entry["id"]))
         return entries
 
+    def skip_members_only(self, video_id: str, **details: Any) -> bool:
+        """Remember a members-only video passed over, unless it is already accounted for.
+
+        Returns whether anything changed. A video with a script or on the failure list
+        is left alone: it is already where a later run will find it.
+        """
+        if self.seen(video_id) or video_id in self.failures or video_id in self.members_only:
+            return False
+        entry = {"skipped_at": _now()}
+        entry.update({key: value for key, value in details.items() if value is not None})
+        self.members_only[video_id] = entry
+        return True
+
+    def skipped_members_only(self) -> list[dict[str, Any]]:
+        """Members-only videos still waiting for a signed-in run, oldest upload first."""
+        entries = [
+            {"id": video_id, **entry}
+            for video_id, entry in self.members_only.items()
+            if not self.seen(video_id) and video_id not in self.failures
+        ]
+        entries.sort(
+            key=lambda entry: (
+                str(entry.get("upload_date") or entry.get("skipped_at") or ""),
+                entry["id"],
+            )
+        )
+        return entries
+
     def forget_failures(self, video_ids: list[str] | None = None) -> list[str]:
         """Drop failure records, so their attempt counts start over. All of them by default."""
         targets = list(self.failures) if video_ids is None else video_ids
@@ -103,6 +145,8 @@ class State:
             "channel": self.channel,
             "videos": self.videos,
             "failures": self.failures,
+            "members_only": self.members_only,
+            "members_only_swept": self.members_only_swept,
         }
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(self.path.suffix + ".tmp")
