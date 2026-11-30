@@ -10,7 +10,11 @@ readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
 dependencies = [
-    "yt-dlp>=2024.4.9",
+    # Signed-in requests (members-only videos) only get YouTube's web clients, and
+    # those need a JavaScript runtime to solve YouTube's challenges; without one the
+    # request fails with "The page needs to be reloaded". `default` brings the
+    # solver scripts (yt-dlp-ejs) and `deno` the runtime yt-dlp turns on by default.
+    "yt-dlp[default,deno]>=2026.11.23",
 ]
 
 [project.optional-dependencies]

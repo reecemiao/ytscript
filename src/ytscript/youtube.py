@@ -225,6 +225,22 @@ class YouTubeClient:
         """Whether requests carry cookies — members-only downloads need them."""
         return bool(self.cookies_file or self.cookies_from_browser)
 
+    def _cookies_rejected(self, video_id: str) -> str:
+        """Why a members-only video was refused even though cookies went with the request.
+
+        YouTube rotates the login cookies of a browser that has it open, so a copy read
+        a while ago stops working and the refusal looks just like being signed out.
+        """
+        if self.cookies_from_browser:
+            refresh = f"open YouTube in {self.cookies_from_browser} to refresh them"
+        else:
+            refresh = "export a fresh cookies.txt"
+        return (
+            f"{video_id} is members-only and YouTube rejected the cookies: they have most "
+            f"likely been rotated ({refresh}; a cookies.txt exported from a private window "
+            "stays valid longer), or the account does not hold the membership"
+        )
+
     def _base_opts(self) -> dict[str, Any]:
         opts: dict[str, Any] = {
             "quiet": self.quiet,
@@ -317,7 +333,10 @@ class YouTubeClient:
                 path = Path(ydl.prepare_filename(info))
         except Exception as exc:
             if _mentions_membership(str(exc)):
-                # A listing without badges (or a video made members-only later) lands here.
+                # A listing without badges (or a video made members-only later) lands here,
+                # and so do cookies YouTube has stopped taking.
+                if self.signed_in:
+                    raise YouTubeError(self._cookies_rejected(video.id)) from exc
                 raise YouTubeError(f"{video.id} is members-only; {_MEMBERSHIP_HINT}") from exc
             raise YouTubeError(
                 f"could not download audio for {video.id}: {exc}", transient=is_transient(exc)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -119,6 +120,59 @@ def test_cookie_settings_reach_yt_dlp(tmp_path: Path) -> None:
 def test_members_only_download_without_cookies_says_what_is_missing(tmp_path: Path) -> None:
     video = Video(id="x", title="T", url="https://y/watch?v=x", members_only=True)
     with pytest.raises(YouTubeError, match="members-only"):
+        YouTubeClient().download_audio(video, tmp_path)
+
+
+class _RefusingYoutubeDL:
+    """Answers every request the way YouTube does when it does not see a member."""
+
+    def __init__(self, opts: dict[str, object]) -> None:
+        pass
+
+    def __enter__(self) -> _RefusingYoutubeDL:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+    def extract_info(self, url: str, download: bool) -> dict[str, object]:
+        raise RuntimeError(
+            "ERROR: [youtube] x: Join this channel to get access to members-only content "
+            "like this video, and other exclusive perks."
+        )
+
+
+@pytest.fixture
+def refusing_youtube(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "ytscript.youtube._load_yt_dlp", lambda: SimpleNamespace(YoutubeDL=_RefusingYoutubeDL)
+    )
+
+
+@pytest.mark.usefixtures("refusing_youtube")
+def test_a_refusal_with_cookies_blames_the_cookies(tmp_path: Path) -> None:
+    video = Video(id="x", title="T", url="https://y/watch?v=x", members_only=True)
+    with pytest.raises(YouTubeError) as caught:
+        YouTubeClient(cookies_from_browser="firefox").download_audio(video, tmp_path)
+    message = str(caught.value)
+    assert "rejected the cookies" in message
+    assert "open YouTube in firefox" in message
+    assert "sign in as a member" not in message
+    assert not caught.value.transient
+
+
+@pytest.mark.usefixtures("refusing_youtube")
+def test_a_refusal_with_a_cookies_file_asks_for_a_fresh_export(tmp_path: Path) -> None:
+    video = Video(id="x", title="T", url="https://y/watch?v=x", members_only=True)
+    with pytest.raises(YouTubeError, match=r"export a fresh cookies\.txt"):
+        YouTubeClient(cookies_file=tmp_path / "cookies.txt").download_audio(video, tmp_path)
+
+
+@pytest.mark.usefixtures("refusing_youtube")
+def test_a_refusal_without_cookies_still_says_to_sign_in(tmp_path: Path) -> None:
+    # No badge in the listing, so the request goes out and YouTube is the one to refuse.
+    video = Video(id="x", title="T", url="https://y/watch?v=x")
+    with pytest.raises(YouTubeError, match="sign in as a member"):
         YouTubeClient().download_audio(video, tmp_path)
 
 
