@@ -21,6 +21,13 @@ dependencies = [
 # Local speech-to-text. Pulls in ctranslate2 + a model download on first use.
 # 1.1 is the floor for the batched pipeline.
 local = ["faster-whisper>=1.1.0"]
+# The CUDA libraries ctranslate2 loads for `whisper_device = "cuda"` and does not
+# bundle: cuBLAS and cuDNN 9. Only for NVIDIA GPUs, and only useful next to `local`.
+# NVIDIA ships no macOS wheels, so the extra installs nothing there.
+cuda = [
+    "nvidia-cublas-cu12; sys_platform != 'darwin'",
+    "nvidia-cudnn-cu12>=9,<10; sys_platform != 'darwin'",
+]
 # Hosted speech-to-text via the OpenAI audio transcription endpoint.
 openai = ["openai>=1.30.0"]
 # Traditional -> simplified conversion, for `convert_to_simplified`. Pure Python,
@@ -52,6 +59,13 @@ dev = [
 # The `local` and `openai` extras pull in different transcription stacks and are
 # never needed at the same time, so resolving them together is wasted work.
 conflicts = [[{ extra = "local" }, { extra = "openai" }]]
+# Lock only versions that ship a wheel for both of these. NVIDIA has dropped Windows
+# wheels from some CUDA releases (nvidia-cublas-cu12 12.9.3), and without this uv
+# would lock one that the `cuda` extra then cannot install on Windows.
+required-environments = [
+    "sys_platform == 'win32' and platform_machine == 'AMD64'",
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/ytscript"]

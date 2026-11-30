@@ -19,6 +19,7 @@ cd ytscript
 uv sync --extra local              # local transcription with faster-whisper
 uv sync --extra openai             # hosted transcription instead
 uv sync --extra local --extra drive   # ... plus uploads to Google Drive
+uv sync --extra local --extra cuda    # local transcription on an NVIDIA GPU
 ```
 
 Commands then run as `uv run ytscript …`, or through `.venv/bin/ytscript` directly. To
@@ -37,22 +38,19 @@ is independent of both and adds the Google client libraries for [saving the scri
 Google Drive](#google-drive), as is the `zh` extra, which adds [OpenCC] for rewriting
 traditional characters as simplified.
 
-**On an NVIDIA GPU, install the CUDA libraries too.** faster-whisper runs on
-[CTranslate2], which needs cuBLAS and cuDNN 9 and does not bundle them. In a checkout:
+**On an NVIDIA GPU, add the `cuda` extra too.** faster-whisper runs on [CTranslate2],
+which needs cuBLAS and cuDNN 9 and does not bundle them; the `cuda` extra installs both
+from NVIDIA's wheels. In a checkout:
 
 ```bash
-uv add nvidia-cublas-cu12 "nvidia-cudnn-cu12>=9,<10"
+uv sync --extra local --extra cuda
 ```
 
-That writes them into `pyproject.toml` and `uv.lock`, which is what you want for a
-machine that always runs on the GPU — leave those edits uncommitted in a contributor
-checkout. For a one-off run instead, `uv run --with nvidia-cublas-cu12 --with
-"nvidia-cudnn-cu12>=9,<10" ytscript run`. A tool install takes the same libraries
-through `--with`:
+Name it on every `uv sync`: a sync without it removes the libraries again. A tool
+install takes the same extra:
 
 ```bash
-uv tool install "ytscript[local] @ git+https://github.com/reecemiao/ytscript" \
-  --with nvidia-cublas-cu12 --with "nvidia-cudnn-cu12>=9,<10"
+uv tool install "ytscript[local,cuda] @ git+https://github.com/reecemiao/ytscript"
 ```
 
 Without them the model load fails on a missing `cudnn_ops64_9.dll` (Windows) or
